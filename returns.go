@@ -153,6 +153,85 @@ func returnLoan(loans []bauduu.Loan, sent time.Time) (bauduu.Loan, bool) {
 	return best, found
 }
 
+// learnedPrefixLen is how much of a delivered return's code is learned as
+// Bauduu's number range: the part DHL keeps fixed even for big ranges.
+const learnedPrefixLen = len(bauduu.ReturnPrefix)
+
+// maxLearnedPrefixes bounds the prefixes kept in the state.
+const maxLearnedPrefixes = 10
+
+// customerCode reports whether code is a 20-digit DHL code from a business
+// customer's number range ("00", customer code, running number).
+func customerCode(code string) bool {
+	return len(code) == 20 && strings.HasPrefix(code, "00") && strings.Trim(code, "0123456789") == ""
+}
+
+// returnPrefixes are the starts of codes known as Bauduu's return labels.
+func returnPrefixes(r returnSettings, learned []string) []string {
+	out := []string{r.Prefix}
+	if r.Learn {
+		for _, p := range learned {
+			if !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func hasPrefix(code string, prefixes []string) bool {
+	return slices.ContainsFunc(prefixes, func(p string) bool { return p != "" && strings.HasPrefix(code, p) })
+}
+
+// learnPrefix adds the number range of a return DHL delivered to Bauduu.
+func learnPrefix(learned []string, code string) []string {
+	if !customerCode(code) {
+		return learned
+	}
+	p := code[:learnedPrefixLen]
+	if slices.Contains(learned, p) {
+		return learned
+	}
+	learned = append(learned, p)
+	if len(learned) > maxLearnedPrefixes {
+		learned = learned[len(learned)-maxLearnedPrefixes:]
+	}
+	return learned
+}
+
+// retryReceiptFor is how long a receipt is read again while DHL has no
+// history for one of its codes yet.
+const retryReceiptFor = 3 * 24 * time.Hour
+
+// announced is when DHL first heard of a parcel: its oldest event.
+func announced(tr *dhl.Shipment) (time.Time, bool) {
+	if tr == nil {
+		return time.Time{}, false
+	}
+	var first time.Time
+	for _, e := range tr.Events {
+		if !e.Time.IsZero() && (first.IsZero() || e.Time.Before(first)) {
+			first = e.Time
+		}
+	}
+	return first, !first.IsZero()
+}
+
+// labelOfLoan reports whether a parcel's label was announced around the
+// day Bauduu shipped the set: Bauduu's return label lies in the box and is
+// announced together with it.
+func labelOfLoan(l bauduu.Loan, tr *dhl.Shipment) bool {
+	if tr == nil || l.Shipped.IsZero() {
+		return false
+	}
+	t, ok := announced(tr)
+	if !ok {
+		return false
+	}
+	d := l.Shipped.DaysUntil(t.In(time.Local))
+	return d >= -1 && d <= 1
+}
+
 // pendingReturns are the sets at home whose return is not yet known.
 func pendingReturns(loans []bauduu.Loan, known []trackedShipment) []bauduu.Loan {
 	have := make(map[int]bool, len(known))
@@ -173,6 +252,8 @@ type returnUpdate struct {
 	Returns  []trackedShipment
 	MailSeen []string
 	Changes  []loanChange
+	// Prefixes are the learned number ranges of Bauduu's return labels.
+	Prefixes []string
 }
 
 // keepReturnDays is how long a delivered return stays in the state after
@@ -184,16 +265,24 @@ const keepReturnDays = 60
 // mailbox and links its code to the last set received; then it queries DHL
 // until the parcel is delivered. inbound are the codes of parcels from
 // Bauduu, which are never returns.
-func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev []trackedShipment, seen []string, inbound []trackedShipment, now time.Time) returnUpdate {
+//
+// A receipt may list other parcels dropped off at the same time, so a code
+// counts only as Bauduu's label: one from a known Bauduu number range
+// (prefixes, learned from delivered returns), or a 20-digit business code
+// DHL announced around the day Bauduu shipped the set. Other codes, like
+// the 12-digit ones of private parcels, are never returns.
+func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev []trackedShipment, seen []string, prefixes []string, inbound []trackedShipment, now time.Time) returnUpdate {
 	if env.returnsOff {
 		// Broken settings must not drop or misjudge known returns.
-		return returnUpdate{Returns: prev, MailSeen: seen}
+		return returnUpdate{Returns: prev, MailSeen: seen, Prefixes: prefixes}
 	}
 	byID := make(map[int]bauduu.Loan, len(loans))
 	for _, l := range loans {
 		byID[l.ID] = l
 	}
-	var u returnUpdate
+	u := returnUpdate{Prefixes: slices.Clone(prefixes)}
+	// Saved returns teach their range before booked ones are dropped.
+	u.learn(env.returns, prev)
 	for _, s := range prev {
 		l, ok := byID[s.LoanID]
 		if !ok {
@@ -217,7 +306,11 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 			u.MailSeen = append(u.MailSeen, id)
 		}
 	}
-	queried := map[string]bool{}
+	// Known returns first: one DHL disproves frees its set for another
+	// receipt, and a delivered one teaches its range before receipts are
+	// judged.
+	trackReturns(ctx, env, &u, now)
+	known := returnPrefixes(env.returns, u.Prefixes)
 
 	if pending := pendingReturns(loans, u.Returns); len(pending) > 0 && env.mail != nil {
 		since := pending[0].Shipped.Time
@@ -230,9 +323,14 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 		if err != nil {
 			env.warn(fmt.Errorf("mail (returns): %w", err))
 		} else {
-			known := map[string]bool{}
+			done := map[string]bool{}
 			for _, s := range append(append([]trackedShipment(nil), inbound...), u.Returns...) {
-				known[s.Code] = true
+				done[s.Code] = true
+			}
+			skip := func(code, why string) {
+				if env.verbose != nil {
+					fmt.Fprintf(env.verbose, "Sendung %s ist keine Rücksendung: %s\n", code, why)
+				}
 			}
 			has := map[int]bool{}
 			for _, s := range u.Returns {
@@ -247,7 +345,7 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 				// the return turns out to go elsewhere.
 				decided := true
 				for _, code := range m.Codes {
-					if known[code] {
+					if done[code] {
 						continue
 					}
 					l, ok := returnLoan(loans, m.Date)
@@ -255,10 +353,15 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 						decided = false
 						continue
 					}
-					known[code] = true
+					done[code] = true
 					if !ok || !l.Active() {
 						continue
 					}
+					if !customerCode(code) {
+						skip(code, "keine Sendungsnummer aus einem Kundenetikett")
+						continue
+					}
+					ranged := hasPrefix(code, known)
 					s := trackedShipment{
 						LoanID: l.ID, Set: loanLabel(l), Carrier: "DHL", Code: code,
 						MailID: m.ID, MailDate: m.Date, Return: true,
@@ -267,19 +370,33 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 					var terr error
 					if env.dhl != nil {
 						cur, terr = env.dhl.Track(ctx, code, env.returns.Zip)
-						queried[code] = true
 					}
 					verdict := checkRecipient(env.returns, m.Text, cur)
 					if verdict == recipientOther {
-						if env.verbose != nil {
-							fmt.Fprintf(env.verbose, "Sendung %s geht nicht an %s %s\n", code, env.returns.Recipient, env.returns.Zip)
-						}
+						skip(code, fmt.Sprintf("geht nicht an %s %s", env.returns.Recipient, env.returns.Zip))
 						continue
+					}
+					if !ranged {
+						_, hasEvents := announced(cur)
+						switch {
+						case env.dhl != nil && !hasEvents && now.Sub(m.Date) < retryReceiptFor:
+							// DHL did not answer or has no data yet:
+							// decide in a later run.
+							if terr != nil {
+								env.warn(fmt.Errorf("%s (Einlieferungsbeleg): %w", code, terr))
+							}
+							done[code] = false
+							decided = false
+							continue
+						case !labelOfLoan(l, cur):
+							skip(code, fmt.Sprintf("Etikett nicht um den Versand von %s (%s) angekündigt", s.Set, l.Shipped))
+							continue
+						}
 					}
 					if terr != nil {
 						env.warn(fmt.Errorf("%s (Rücksendung %s): %w", code, shortSet(s.Set), terr))
 					}
-					s.Confirmed = verdict == recipientConfirmed
+					s.Confirmed = ranged || verdict == recipientConfirmed
 					has[l.ID] = true
 					found++
 					line := fmt.Sprintf("Rücksendung von %s eingeliefert: DHL %s %s", s.Set, code, dhl.TrackingURL(code))
@@ -314,14 +431,22 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 		}
 	}
 	sort.SliceStable(u.Returns, func(i, j int) bool { return u.Returns[i].LoanID > u.Returns[j].LoanID })
+	// New returns DHL already delivered teach their range too.
+	u.learn(env.returns, u.Returns)
+	return u
+}
 
+// trackReturns queries DHL for the known returns not yet delivered, drops
+// those DHL shows going elsewhere and learns the number ranges of returns
+// delivered to Bauduu.
+func trackReturns(ctx context.Context, env *trackEnv, u *returnUpdate, now time.Time) {
 	if env.dhl == nil {
-		return u
+		return
 	}
 	kept := u.Returns[:0]
 	for i := range u.Returns {
 		s := &u.Returns[i]
-		if queried[s.Code] || !s.trackable() || s.done() {
+		if !s.trackable() || s.done() {
 			kept = append(kept, *s)
 			continue
 		}
@@ -352,7 +477,17 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 		kept = append(kept, *s)
 	}
 	u.Returns = kept
-	return u
+	u.learn(env.returns, u.Returns)
+}
+
+// learn adds the number ranges of returns DHL delivered to Bauduu: DHL
+// names the recipient once it delivered.
+func (u *returnUpdate) learn(r returnSettings, returns []trackedShipment) {
+	for _, s := range returns {
+		if s.Tracking != nil && s.Tracking.Delivered && trackingVerdict(r, s.Tracking) == recipientConfirmed {
+			u.Prefixes = learnPrefix(u.Prefixes, s.Code)
+		}
+	}
 }
 
 // returnLabel names a return in titles: "Rücksendung Riesenrad 3in1".

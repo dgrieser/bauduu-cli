@@ -32,6 +32,9 @@ type watchState struct {
 	// drop-off receipts already read.
 	Returns        []trackedShipment `json:"returns,omitempty"`
 	ReturnMailSeen []string          `json:"return_mail_seen,omitempty"`
+	// ReturnPrefixes are the number ranges of Bauduu's return labels,
+	// learned from returns DHL delivered to Bauduu.
+	ReturnPrefixes []string `json:"return_prefixes,omitempty"`
 }
 
 // loanChange is one detected difference, phrased for a notification.
@@ -422,8 +425,8 @@ func runWatch(ctx context.Context, out io.Writer, opts *options, w *watchOptions
 	u := updateShipments(ctx, env, loans, prev.Shipments, prev.MailSeen, now)
 	next.Shipments, next.MailSeen = u.Shipments, u.MailSeen
 	changes = append(changes, u.Changes...)
-	r := updateReturns(ctx, env, loans, prev.Returns, prev.ReturnMailSeen, u.Shipments, now)
-	next.Returns, next.ReturnMailSeen = r.Returns, r.MailSeen
+	r := updateReturns(ctx, env, loans, prev.Returns, prev.ReturnMailSeen, prev.ReturnPrefixes, u.Shipments, now)
+	next.Returns, next.ReturnMailSeen, next.ReturnPrefixes = r.Returns, r.MailSeen, r.Prefixes
 	changes = append(changes, r.Changes...)
 	if len(changes) == 0 {
 		if w.verbose {
