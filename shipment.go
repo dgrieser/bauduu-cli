@@ -681,11 +681,11 @@ func runTrack(ctx context.Context, out io.Writer, opts *options, f *trackFlags, 
 	}
 	// Known codes come from the watch state, if there is one.
 	var prev, prevReturns []trackedShipment
-	var seen, returnSeen []string
+	var seen, returnSeen, prefixes []string
 	if path := defaultStatePath(creds.User); path != "" {
 		if st, err := loadState(path); err == nil && st != nil && strings.EqualFold(st.User, creds.User) {
 			prev, seen = st.Shipments, st.MailSeen
-			prevReturns, returnSeen = st.Returns, st.ReturnMailSeen
+			prevReturns, returnSeen, prefixes = st.Returns, st.ReturnMailSeen, st.ReturnPrefixes
 		}
 	}
 	// track always queries, delivered or not.
@@ -707,7 +707,7 @@ func runTrack(ctx context.Context, out io.Writer, opts *options, f *trackFlags, 
 	env.warn = func(err error) { failed = append(failed, err) }
 	now := time.Now()
 	u := updateShipments(ctx, env, loans, prev, seen, now)
-	r := updateReturns(ctx, env, loans, prevReturns, returnSeen, u.Shipments, now)
+	r := updateReturns(ctx, env, loans, prevReturns, returnSeen, prefixes, u.Shipments, now)
 	pending := pendingLoans(loans, u.Shipments)
 	if err := renderShipments(out, opts, append(r.Returns, u.Shipments...), env.dhl.APIKey == ""); err != nil {
 		return err

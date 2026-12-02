@@ -182,7 +182,8 @@ A mail is linked to the set whose shipping date ("Versendet") is closest to
 the mail date, at most 5 days apart. Config keys: `mail_protocol`,
 `mail_host`, `mail_port`, `mail_security`, `mail_user`, `mail_password`,
 `mail_mailbox`, `mail_from`, `return_from`, `return_recipient`,
-`return_zip`, `dhl_api_key` and `dhl_zip`.
+`return_zip`, `return_prefix_learn`, `return_prefix`, `dhl_api_key` and
+`dhl_zip`.
 
 ### Returns
 
@@ -199,19 +200,39 @@ Description: Rücksendung von Riesenrad 3in1 (31119) eingeliefert: DHL 003404343
 ```
 
 Settings (`bauduu setup mail` asks for them, or `--return-from`,
-`--return-recipient`, `--return-zip`):
+`--return-recipient`, `--return-zip`, `--return-learn`, `--return-prefix`):
 
 | Key                | Default              | Meaning                                                |
 |--------------------|----------------------|--------------------------------------------------------|
 | `return_from`      | `packstation@dhl.de` | senders of the receipts, comma-separated               |
 | `return_recipient` | `Bauduu`             | text the recipient's name must contain                 |
 | `return_zip`       | `44579`              | recipient's postal code, also used for DHL queries     |
+| `return_prefix_learn` | `yes`             | learn Bauduu's label ranges from delivered returns     |
+| `return_prefix`    | `0034043435824`      | start of the codes of Bauduu's return labels           |
 
 The receipt does not name the recipient, and DHL's API names it only when
 asked with the recipient's postal code, which it often does not do for
 returns either. So a parcel is only skipped when the receipt or DHL names
 another recipient or postal code; when it matches, the return counts as
 confirmed, otherwise the notification says "Empfänger … nicht bestätigt".
+
+A receipt may list other parcels dropped off at the same time, so a code
+counts as the return only if it is Bauduu's return label, the one in the box
+with the set:
+
+1. It starts with a known Bauduu prefix. DHL gives every business customer a
+   number range of its own (`00`, customer code, running number), so such a
+   code is Bauduu's for sure and counts as confirmed. The known prefixes are
+   `return_prefix` and, unless `return_prefix_learn = no`, the first 13
+   digits of every return DHL delivered to Bauduu (kept in the watch state),
+   in case Bauduu gets a new range.
+2. Or it is another 20-digit business code that DHL announced within a day
+   of the day Bauduu shipped the set: the label is announced together with
+   the parcel. This needs DHL tracking; while DHL does not answer or has no
+   history for the code yet, the receipt is read again, for up to 3 days.
+3. Anything else, such as the 12-digit codes of private parcels, is not a
+   return.
+
 Each receipt is read once; a set gets one return. `bauduu mail --returns`
 lists the receipts, `bauduu track` shows the returns next to the parcels
 from Bauduu.

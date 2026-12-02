@@ -1,0 +1,33 @@
+Return-Path: <packstation@dhl.de>
+From: DHL Paket <packstation@dhl.de>
+To: erika@example.com
+Subject: Einlieferungsbeleg: Ihr Versand an der Packstation
+Date: Wed, 02 Dec 2026 08:06:32 +0100
+Message-ID: <receipt-2@dhl.de>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1"
+
+--b1
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<html><body>
+<p>Hallo Erika Mustermann,</p>
+<p>Sie haben Ihre Sendung(en)<strong> erfolgreich eingeliefert.</strong></p>
+<table><tr><td>
+<p><strong>Ihre Versandinformationen</strong></p>
+<p>Sendungsnummer(n):</p>
+<p><a href=3D"https://custcomm.dhl.de/go/10/x.html?piececode=3D233991539543">=
+233991539543</a></p>
+<p><a href=3D"https://custcomm.dhl.de/go/10/x.html?piececode=3D523350670450">=
+523350670450</a></p>
+<p><a href=3D"https://custcomm.dhl.de/go/10/x.html?piececode=3D523350298620">=
+523350298620</a></p>
+<p>Abgabezeitpunkt</p>
+<p><strong>02.12.2026, 08:06 Uhr</strong></p>
+<p>Abgabestelle</p>
+<p><strong>Packstation 119, 32312 L=C3=BCbbecke</strong></p>
+</td></tr></table>
+<p>Viele Gr=C3=BC=C3=9Fe</p>
+</body></html>
+--b1--

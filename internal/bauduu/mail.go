@@ -75,6 +75,13 @@ const (
 	ReturnZip       = "44579"
 )
 
+// ReturnPrefix starts the codes of Bauduu's own return labels, the ones in
+// the box with the set. DHL gives every business customer a number range of
+// its own: "00", the customer code and the running number. The 13 digits
+// here are the part DHL keeps fixed even for ranges of up to a million
+// parcels a year; both returns seen so far share 15.
+const ReturnPrefix = "0034043435824"
+
 var (
 	// "Sendungsnummer(n):", "Sendungsnummer:", "Sendungsnummern"
 	returnLabelRe = regexp.MustCompile(`(?i)sendungsnummer(?:\(n\)|n)?`)

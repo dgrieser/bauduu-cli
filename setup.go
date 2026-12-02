@@ -34,6 +34,8 @@ const (
 	keyReturnFrom   = "return_from"
 	keyReturnName   = "return_recipient"
 	keyReturnZip    = "return_zip"
+	keyReturnLearn  = "return_prefix_learn"
+	keyReturnPrefix = "return_prefix"
 	keyDHLZip       = "dhl_zip"
 	keyDHLAPIKey    = "dhl_api_key"
 )
@@ -47,20 +49,39 @@ type mailSettings struct {
 
 // returnSettings say how to recognize the parcels sent back to Bauduu: DHL's
 // drop-off receipts come from one of From, the parcel goes to a recipient
-// whose name contains Recipient, at postal code Zip.
+// whose name contains Recipient, at postal code Zip. Codes starting with
+// Prefix are Bauduu's return labels; with Learn set, the prefixes of
+// returns DHL delivered to Bauduu count too.
 type returnSettings struct {
 	From      []string
 	Recipient string
 	Zip       string
+	Prefix    string
+	Learn     bool
 }
 
-// returnSettingsFrom reads the return settings, with Bauduu's address and
-// DHL's Packstation sender as defaults.
+// returnSettingsFrom reads the return settings, with Bauduu's address,
+// label prefix and DHL's Packstation sender as defaults.
 func returnSettingsFrom(cfg map[string]string) (returnSettings, error) {
 	r := returnSettings{
 		From:      splitList(cfg[keyReturnFrom]),
 		Recipient: strings.TrimSpace(cfg[keyReturnName]),
 		Zip:       strings.TrimSpace(cfg[keyReturnZip]),
+		Prefix:    strings.TrimSpace(cfg[keyReturnPrefix]),
+		Learn:     true,
+	}
+	if v := strings.TrimSpace(cfg[keyReturnLearn]); v != "" {
+		learn, ok := parseYesNo(v)
+		if !ok {
+			return r, fmt.Errorf("config %s: want yes or no, got %q", keyReturnLearn, v)
+		}
+		r.Learn = learn
+	}
+	if r.Prefix == "" {
+		r.Prefix = bauduu.ReturnPrefix
+	}
+	if !validPrefix(r.Prefix) {
+		return r, fmt.Errorf("config %s: invalid prefix %q (want 8 to 19 digits)", keyReturnPrefix, r.Prefix)
 	}
 	if len(r.From) == 0 {
 		r.From = []string{bauduu.ReturnSender}
@@ -147,6 +168,29 @@ func resolveZip(flagZip, configPath string) (string, error) {
 var zipRe = regexp.MustCompile(`^[0-9]{5}$`)
 
 func validZip(s string) bool { return zipRe.MatchString(s) }
+
+var prefixRe = regexp.MustCompile(`^[0-9]{8,19}$`)
+
+// validPrefix accepts the start of a 20-digit DHL code.
+func validPrefix(s string) bool { return prefixRe.MatchString(s) }
+
+// parseYesNo reads yes/no answers and config values, in English or German.
+func parseYesNo(s string) (v, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "y", "yes", "j", "ja", "true", "1", "on":
+		return true, true
+	case "n", "no", "nein", "false", "0", "off":
+		return false, true
+	}
+	return false, false
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
 
 // prompter asks for values on the terminal, offering the current value as
 // the default.
@@ -235,6 +279,7 @@ func skipHint(label, def string, optional bool) string {
 type setupMailFlags struct {
 	protocol, host, security, user, mailbox, from string
 	returnFrom, returnName, returnZip             string
+	returnLearn, returnPrefix                     string
 	port                                          int
 	noTest                                        bool
 	days                                          int
@@ -274,6 +319,8 @@ func (f *setupMailFlags) register(cmd *cobra.Command) {
 	fl.StringVar(&f.returnFrom, "return-from", "", "senders of DHL's drop-off receipts for returns, comma-separated (default "+bauduu.ReturnSender+")")
 	fl.StringVar(&f.returnName, "return-recipient", "", "part of the name returns are addressed to (default "+bauduu.ReturnRecipient+")")
 	fl.StringVar(&f.returnZip, "return-zip", "", "postal code returns are addressed to (default "+bauduu.ReturnZip+")")
+	fl.StringVar(&f.returnLearn, "return-learn", "", "learn the prefixes of Bauduu's return labels from delivered returns: yes or no (default yes)")
+	fl.StringVar(&f.returnPrefix, "return-prefix", "", "start of the codes of Bauduu's return labels (default "+bauduu.ReturnPrefix+")")
 	fl.BoolVar(&f.noTest, "no-test", false, "save without testing the connection")
 	fl.IntVar(&f.days, "days", 60, "days of mail to search in the test")
 }
@@ -359,7 +406,24 @@ func runSetupMail(ctx context.Context, out io.Writer, opts *options, f *setupMai
 	if s.Return.Zip, err = p.ask("Postleitzahl der Rücksendungen", pick("return-zip", f.returnZip, keyReturnZip, bauduu.ReturnZip)); err != nil {
 		return err
 	}
-	if s.Return, err = returnSettingsFrom(map[string]string{keyReturnFrom: from, keyReturnName: s.Return.Recipient, keyReturnZip: s.Return.Zip}); err != nil {
+	learn, err := p.ask("Präfix der Rücksendeetiketten aus zugestellten Rücksendungen lernen (ja/nein)", pick("return-learn", f.returnLearn, keyReturnLearn, "ja"))
+	if err != nil {
+		return err
+	}
+	learnOn, ok := parseYesNo(learn)
+	if !ok {
+		return fmt.Errorf("want ja or nein, got %q", learn)
+	}
+	prefix := pick("return-prefix", f.returnPrefix, keyReturnPrefix, bauduu.ReturnPrefix)
+	if !learnOn {
+		if prefix, err = p.ask("Präfix der Sendungsnummern von Bauduus Rücksendeetiketten", prefix); err != nil {
+			return err
+		}
+	}
+	if s.Return, err = returnSettingsFrom(map[string]string{
+		keyReturnFrom: from, keyReturnName: s.Return.Recipient, keyReturnZip: s.Return.Zip,
+		keyReturnLearn: yesNo(learnOn), keyReturnPrefix: prefix,
+	}); err != nil {
 		return err
 	}
 	s.Timeout = opts.timeout
@@ -405,6 +469,8 @@ func runSetupMail(ctx context.Context, out io.Writer, opts *options, f *setupMai
 		{keyReturnFrom, strings.Join(s.Return.From, ", ")},
 		{keyReturnName, s.Return.Recipient},
 		{keyReturnZip, s.Return.Zip},
+		{keyReturnLearn, yesNo(s.Return.Learn)},
+		{keyReturnPrefix, s.Return.Prefix},
 	})
 	if err != nil {
 		return fmt.Errorf("save config: %w", err)
