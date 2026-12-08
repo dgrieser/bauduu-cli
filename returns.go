@@ -254,6 +254,9 @@ type returnUpdate struct {
 	Changes  []loanChange
 	// Prefixes are the learned number ranges of Bauduu's return labels.
 	Prefixes []string
+	// Tried are the receipt codes DHL knew nothing about yet, with the
+	// time of the last query.
+	Tried map[string]time.Time
 }
 
 // keepReturnDays is how long a delivered return stays in the state after
@@ -271,10 +274,10 @@ const keepReturnDays = 60
 // (prefixes, learned from delivered returns), or a 20-digit business code
 // DHL announced around the day Bauduu shipped the set. Other codes, like
 // the 12-digit ones of private parcels, are never returns.
-func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev []trackedShipment, seen []string, prefixes []string, inbound []trackedShipment, now time.Time) returnUpdate {
+func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev []trackedShipment, seen []string, prefixes []string, tried map[string]time.Time, inbound []trackedShipment, now time.Time) returnUpdate {
 	if env.returnsOff {
 		// Broken settings must not drop or misjudge known returns.
-		return returnUpdate{Returns: prev, MailSeen: seen, Prefixes: prefixes}
+		return returnUpdate{Returns: prev, MailSeen: seen, Prefixes: prefixes, Tried: tried}
 	}
 	byID := make(map[int]bauduu.Loan, len(loans))
 	for _, l := range loans {
@@ -312,6 +315,10 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 	trackReturns(ctx, env, &u, now)
 	known := returnPrefixes(env.returns, u.Prefixes)
 
+	if env.mail == nil {
+		// The receipts are read again once the mailbox is back.
+		u.Tried = tried
+	}
 	if pending := pendingReturns(loans, u.Returns); len(pending) > 0 && env.mail != nil {
 		since := pending[0].Shipped.Time
 		for _, l := range pending[1:] {
@@ -322,6 +329,8 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 		mails, err := fetchReturnMails(ctx, *env.mail, since, func(id string) bool { return seenSet[id] })
 		if err != nil {
 			env.warn(fmt.Errorf("mail (returns): %w", err))
+			// The receipts are read again later: keep their pacing.
+			u.Tried = tried
 		} else {
 			done := map[string]bool{}
 			for _, s := range append(append([]trackedShipment(nil), inbound...), u.Returns...) {
@@ -369,7 +378,15 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 					var cur *dhl.Shipment
 					var terr error
 					if env.dhl != nil {
+						if last, ok := tried[code]; ok && now.Sub(m.Date) < retryReceiptFor && !env.dueSince(code, last, now) {
+							// Asked recently without an answer: wait.
+							keepTried(&u, code, last)
+							done[code] = false
+							decided = false
+							continue
+						}
 						cur, terr = env.dhl.Track(ctx, code, env.returns.Zip)
+						s.Tried = now.UTC().Truncate(time.Second)
 					}
 					verdict := checkRecipient(env.returns, m.Text, cur)
 					if verdict == recipientOther {
@@ -385,6 +402,7 @@ func updateReturns(ctx context.Context, env *trackEnv, loans []bauduu.Loan, prev
 							if terr != nil {
 								env.warn(fmt.Errorf("%s (Einlieferungsbeleg): %w", code, terr))
 							}
+							keepTried(&u, code, s.Tried)
 							done[code] = false
 							decided = false
 							continue
@@ -446,11 +464,12 @@ func trackReturns(ctx context.Context, env *trackEnv, u *returnUpdate, now time.
 	kept := u.Returns[:0]
 	for i := range u.Returns {
 		s := &u.Returns[i]
-		if !s.trackable() || s.done() {
+		if !s.trackable() || s.done() || !env.due(s, now) {
 			kept = append(kept, *s)
 			continue
 		}
 		cur, err := env.dhl.Track(ctx, s.Code, env.returns.Zip)
+		s.Tried = now.UTC().Truncate(time.Second)
 		if err != nil {
 			env.warn(fmt.Errorf("%s (Rücksendung %s): %w", s.Code, shortSet(s.Set), err))
 			if cur == nil {
@@ -488,6 +507,14 @@ func (u *returnUpdate) learn(r returnSettings, returns []trackedShipment) {
 			u.Prefixes = learnPrefix(u.Prefixes, s.Code)
 		}
 	}
+}
+
+// keepTried remembers when an undecided receipt code was last queried.
+func keepTried(u *returnUpdate, code string, at time.Time) {
+	if u.Tried == nil {
+		u.Tried = map[string]time.Time{}
+	}
+	u.Tried[code] = at
 }
 
 // returnLabel names a return in titles: "Rücksendung Riesenrad 3in1".

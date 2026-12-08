@@ -292,6 +292,7 @@ func (r apiShipment) convert(code string) *Shipment {
 			Time:     parseTime(string(e.Timestamp)),
 			Location: domestic(clean(string(e.Location.Address.Locality)), home),
 			Status:   e.text(),
+			Phase:    e.phase(),
 		}
 		s.Events = append(s.Events, ev)
 		if newest == nil || ev.Time.After(newestTime) {

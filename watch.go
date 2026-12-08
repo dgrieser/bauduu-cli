@@ -35,6 +35,22 @@ type watchState struct {
 	// ReturnPrefixes are the number ranges of Bauduu's return labels,
 	// learned from returns DHL delivered to Bauduu.
 	ReturnPrefixes []string `json:"return_prefixes,omitempty"`
+	// ReturnTried are the codes of receipts DHL knew nothing about yet,
+	// with the time of the last query.
+	ReturnTried map[string]time.Time `json:"return_tried,omitempty"`
+}
+
+// openParcels counts the parcels of the state that DHL is still asked about.
+func openParcels(st *watchState) int {
+	n := len(st.ReturnTried)
+	for _, list := range [][]trackedShipment{st.Shipments, st.Returns} {
+		for i := range list {
+			if list[i].trackable() && !list[i].done() {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // loanChange is one detected difference, phrased for a notification.
@@ -400,6 +416,13 @@ func runWatch(ctx context.Context, out io.Writer, opts *options, w *watchOptions
 	if prev != nil && prev.User != "" && !strings.EqualFold(prev.User, creds.User) {
 		return fmt.Errorf("state file %s belongs to user %q, not %q; use another --state", statePath, prev.User, creds.User)
 	}
+	if env.dhl != nil && prev != nil {
+		perDay, err := resolveQueriesPerDay(opts.configPath)
+		if err != nil {
+			env.warn(err)
+		}
+		env.trackEvery = trackInterval(openParcels(prev), perDay)
+	}
 	client, err := login(ctx, opts, creds)
 	if err != nil {
 		return err
@@ -425,8 +448,8 @@ func runWatch(ctx context.Context, out io.Writer, opts *options, w *watchOptions
 	u := updateShipments(ctx, env, loans, prev.Shipments, prev.MailSeen, now)
 	next.Shipments, next.MailSeen = u.Shipments, u.MailSeen
 	changes = append(changes, u.Changes...)
-	r := updateReturns(ctx, env, loans, prev.Returns, prev.ReturnMailSeen, prev.ReturnPrefixes, u.Shipments, now)
-	next.Returns, next.ReturnMailSeen, next.ReturnPrefixes = r.Returns, r.MailSeen, r.Prefixes
+	r := updateReturns(ctx, env, loans, prev.Returns, prev.ReturnMailSeen, prev.ReturnPrefixes, prev.ReturnTried, u.Shipments, now)
+	next.Returns, next.ReturnMailSeen, next.ReturnPrefixes, next.ReturnTried = r.Returns, r.MailSeen, r.Prefixes, r.Tried
 	changes = append(changes, r.Changes...)
 	if len(changes) == 0 {
 		if w.verbose {

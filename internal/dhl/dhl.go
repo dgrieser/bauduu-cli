@@ -69,6 +69,19 @@ type Event struct {
 	Time     time.Time `json:"time"`
 	Location string    `json:"location,omitempty"`
 	Status   string    `json:"status"`
+	// Phase is the event's Phase constant; only the API gives it.
+	Phase string `json:"phase,omitempty"`
+}
+
+// Announcement reports whether the event is the sender's electronic
+// announcement: "elektronisch angekündigt" from the API, "Auftragsdaten …
+// elektronisch an DHL übermittelt" from dhl.de.
+func (e Event) Announcement() bool {
+	if e.Phase == PhaseAnnounced {
+		return true
+	}
+	s := strings.ToLower(e.Status)
+	return strings.Contains(s, "elektronisch") && (strings.Contains(s, "angekündigt") || strings.Contains(s, "übermittelt"))
 }
 
 // Shipment is the tracking state of one piece code.
