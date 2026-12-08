@@ -130,6 +130,10 @@ follows the parcel on dhl.de.
    ask the API and fall back to dhl.de when it fails (with a warning, unless
    the API just does not know the code). The free plan allows 250 queries a
    day and one every five seconds; bauduu-cli waits between queries.
+   `watch` spreads `dhl_queries_per_day` (default 200, leaving some for
+   `track`) over the parcels it follows: with one parcel on the way it asks
+   DHL at most every 7.2 minutes, with two every 14.4 minutes, and so on.
+   Runs in between keep the last state. `0` turns the pacing off.
    `BAUDUU_DHL_API_KEY`, `BAUDUU_DHL_ZIP` and `--zip` on `track`/`watch`
    override the stored values.
 
@@ -251,9 +255,13 @@ run stores a baseline. Without changes it prints nothing, so cron stays quiet.
 With a mailbox configured, watch also follows the parcels: while a set is
 "Ausgeliehen" without a known tracking code, it searches the mailbox for
 Bauduu's shipping mail and notifies as soon as the code is known
-(`Bauduu: Trackingnummer für Riesenrad 3in1`). From then on every run queries
-DHL and reports each new status or history event until the parcel is
-delivered. The title says where the parcel is (`Bauduu: Sendung Riesenrad
+(`Bauduu: Trackingnummer für Riesenrad 3in1`). From then on watch queries
+DHL (paced, see `dhl_queries_per_day`) and reports each new status or history
+event until the parcel is delivered. An announcement DHL adds after the
+parcel is already moving is not reported. When the API fails and dhl.de
+answers instead, dhl.de's events take the wording and place the API gave for
+the same minute, so switching sources reports nothing twice and keeps the
+place in the title. The title says where the parcel is (`Bauduu: Sendung Riesenrad
 3in1 unterwegs (Bielefeld)`, `… angekündigt`, `… in Zustellung`,
 `Bauduu: Zugestellt: Riesenrad 3in1`), the description has the full DHL
 text:

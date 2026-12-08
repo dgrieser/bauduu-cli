@@ -38,6 +38,7 @@ const (
 	keyReturnPrefix = "return_prefix"
 	keyDHLZip       = "dhl_zip"
 	keyDHLAPIKey    = "dhl_api_key"
+	keyDHLPerDay    = "dhl_queries_per_day"
 )
 
 // mailSettings is the mailbox configuration plus the sender to look for.
@@ -625,6 +626,23 @@ func sourceName(s *dhl.Shipment) string {
 		return "DHL-API"
 	}
 	return "dhl.de"
+}
+
+// resolveQueriesPerDay reads how many DHL queries watch may spend a day.
+func resolveQueriesPerDay(configPath string) (int, error) {
+	cfg, err := readConfig(configPath)
+	if err != nil {
+		return dhlQueriesPerDay, err
+	}
+	v := strings.TrimSpace(cfg[keyDHLPerDay])
+	if v == "" {
+		return dhlQueriesPerDay, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return dhlQueriesPerDay, fmt.Errorf("config %s: want a number of queries, got %q", keyDHLPerDay, v)
+	}
+	return n, nil
 }
 
 var errNoMail = errors.New("no mailbox configured (run 'bauduu setup mail')")

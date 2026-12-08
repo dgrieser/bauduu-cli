@@ -96,7 +96,7 @@ func TestUpdateReturnsFindsReceipt(t *testing.T) {
 	// The inbound parcel's code is never taken for a return.
 	inbound := []trackedShipment{{LoanID: 8, Code: "00340434698381831612"}}
 	now := at("2026-11-11 17:00")
-	u := updateReturns(context.Background(), env, loans, nil, nil, nil, inbound, now)
+	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, inbound, now)
 	if len(u.Returns) != 1 {
 		t.Fatalf("returns = %+v", u.Returns)
 	}
@@ -114,13 +114,13 @@ func TestUpdateReturnsFindsReceipt(t *testing.T) {
 	}
 	// Known return: the mailbox is not searched again.
 	env.mail.Password = "wrong"
-	if u = updateReturns(context.Background(), env, loans, u.Returns, u.MailSeen, nil, inbound, now); len(u.Changes) != 0 || len(u.Returns) != 1 {
+	if u = updateReturns(context.Background(), env, loans, u.Returns, u.MailSeen, nil, nil, inbound, now); len(u.Changes) != 0 || len(u.Returns) != 1 {
 		t.Errorf("second run = %+v", u)
 	}
 	// Once Bauduu booked the return and DHL delivered, the return is dropped.
 	u.Returns[0].Tracking = &dhl.Shipment{Delivered: true}
 	loans[0].Returned, loans[0].Status = day("2026-11-13"), "Zurückgegeben"
-	if u = updateReturns(context.Background(), env, loans, u.Returns, u.MailSeen, nil, nil, now); len(u.Returns) != 0 {
+	if u = updateReturns(context.Background(), env, loans, u.Returns, u.MailSeen, nil, nil, nil, now); len(u.Returns) != 0 {
 		t.Errorf("after return = %+v", u.Returns)
 	}
 }
@@ -138,7 +138,7 @@ func TestUpdateReturnsSkipsOtherRecipient(t *testing.T) {
 	ms := testMailboxWith(t, "return_receipt.eml")
 	env := &trackEnv{mail: &ms, returns: ms.Return, dhl: client, warn: func(err error) { t.Error(err) }}
 	loans := []bauduu.Loan{{ID: 8, Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
-	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, at("2026-11-11 17:00"))
+	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, nil, at("2026-11-11 17:00"))
 	if len(u.Returns) != 0 || len(u.Changes) != 0 || len(u.MailSeen) != 1 {
 		t.Errorf("other recipient = %+v", u)
 	}
@@ -181,7 +181,7 @@ func TestUpdateReturnsDropsDisprovedReturn(t *testing.T) {
 	env := &trackEnv{returns: defaultReturns(), dhl: client, warn: func(err error) { t.Error(err) }}
 	loans := []bauduu.Loan{{ID: 8, SKU: "31119-1", Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
 	prev := []trackedShipment{{LoanID: 8, Carrier: "DHL", Code: "C9", Return: true, MailDate: at("2026-11-11 16:27")}}
-	u := updateReturns(context.Background(), env, loans, prev, nil, nil, nil, at("2026-11-12 09:00"))
+	u := updateReturns(context.Background(), env, loans, prev, nil, nil, nil, nil, at("2026-11-12 09:00"))
 	if len(u.Returns) != 0 || len(u.Changes) != 1 || u.Changes[0].Title != "Rücksendung Riesenrad 3in1: falsche Sendung" {
 		t.Errorf("disproved = %+v", u)
 	}
@@ -190,7 +190,7 @@ func TestUpdateReturnsDropsDisprovedReturn(t *testing.T) {
 func TestUpdateReturnsKeepsStateWhenOff(t *testing.T) {
 	env := &trackEnv{returnsOff: true, warn: func(err error) { t.Error(err) }}
 	prev := []trackedShipment{{LoanID: 8, Code: "C9", Return: true}}
-	u := updateReturns(context.Background(), env, nil, prev, []string{"m1"}, nil, nil, time.Now())
+	u := updateReturns(context.Background(), env, nil, prev, []string{"m1"}, nil, nil, nil, time.Now())
 	if len(u.Returns) != 1 || len(u.MailSeen) != 1 || len(u.Changes) != 0 {
 		t.Errorf("off = %+v", u)
 	}
@@ -230,7 +230,7 @@ func TestUpdateReturnsSkipsForeignParcels(t *testing.T) {
 	ms := testMailboxWith(t, "return_receipt_multi.eml")
 	env := &trackEnv{mail: &ms, returns: ms.Return, dhl: client, warn: func(err error) { t.Error(err) }}
 	loans := []bauduu.Loan{{ID: 90933, Name: "Schaufelradbagger 42055", Shipped: day("2026-11-17"), Status: "Ausgeliehen"}}
-	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, at("2026-12-02 08:40"))
+	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, nil, at("2026-12-02 08:40"))
 	if len(u.Returns) != 0 || len(u.Changes) != 0 || len(u.MailSeen) != 1 {
 		t.Errorf("foreign parcels = %+v", u)
 	}
@@ -242,7 +242,7 @@ func TestUpdateReturnsGivesUpReceipt(t *testing.T) {
 	env := &trackEnv{mail: &ms, returns: ms.Return, dhl: fakeReturnAPI(t, nil), warn: func(error) {}}
 	env.returns.Prefix = "0034043400000"
 	loans := []bauduu.Loan{{ID: 8, Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
-	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, at("2026-11-15 17:00"))
+	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, nil, at("2026-11-15 17:00"))
 	if len(u.Returns) != 0 || len(u.MailSeen) != 1 {
 		t.Errorf("old receipt = %+v", u)
 	}
@@ -280,7 +280,7 @@ func TestUpdateReturnsAnnouncedLabel(t *testing.T) {
 			env := &trackEnv{mail: &ms, returns: ms.Return, dhl: fakeReturnAPI(t, shipments), warn: func(error) { warnings++ }}
 			env.returns.Prefix = "0034043400000"
 			loans := []bauduu.Loan{{ID: 8, Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
-			u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, at("2026-11-11 17:00"))
+			u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, nil, at("2026-11-11 17:00"))
 			if len(u.Returns) != c.returns || len(u.MailSeen) != c.seen || warnings != c.warnings {
 				t.Errorf("got %d returns, %d seen, %d warnings: %+v", len(u.Returns), len(u.MailSeen), warnings, u)
 			}
@@ -297,17 +297,17 @@ func TestUpdateReturnsNeedsRangeWithoutDHL(t *testing.T) {
 	env := &trackEnv{mail: &ms, returns: ms.Return, warn: func(err error) { t.Error(err) }}
 	env.returns.Prefix = "0034043400000"
 	loans := []bauduu.Loan{{ID: 8, Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
-	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, at("2026-11-11 17:00"))
+	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, nil, at("2026-11-11 17:00"))
 	if len(u.Returns) != 0 || len(u.MailSeen) != 1 {
 		t.Errorf("without DHL = %+v", u)
 	}
 	// A learned range counts, unless learning is off.
-	u = updateReturns(context.Background(), env, loans, nil, nil, []string{"0034043435824"}, nil, at("2026-11-11 17:00"))
+	u = updateReturns(context.Background(), env, loans, nil, nil, []string{"0034043435824"}, nil, nil, at("2026-11-11 17:00"))
 	if len(u.Returns) != 1 || !u.Returns[0].Confirmed {
 		t.Errorf("learned = %+v", u)
 	}
 	env.returns.Learn = false
-	u = updateReturns(context.Background(), env, loans, nil, nil, []string{"0034043435824"}, nil, at("2026-11-11 17:00"))
+	u = updateReturns(context.Background(), env, loans, nil, nil, []string{"0034043435824"}, nil, nil, at("2026-11-11 17:00"))
 	if len(u.Returns) != 0 {
 		t.Errorf("learning off = %+v", u)
 	}
@@ -321,7 +321,7 @@ func TestUpdateReturnsLearnsPrefix(t *testing.T) {
 	env := &trackEnv{returns: defaultReturns(), dhl: client, warn: func(err error) { t.Error(err) }}
 	loans := []bauduu.Loan{{ID: 8, Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
 	prev := []trackedShipment{{LoanID: 8, Carrier: "DHL", Code: code, Return: true, MailDate: at("2026-11-11 16:27")}}
-	u := updateReturns(context.Background(), env, loans, prev, nil, []string{"0034043435824"}, nil, at("2026-11-13 12:00"))
+	u := updateReturns(context.Background(), env, loans, prev, nil, []string{"0034043435824"}, nil, nil, at("2026-11-13 12:00"))
 	if len(u.Prefixes) != 2 || u.Prefixes[1] != "0034043499994" {
 		t.Errorf("prefixes = %v", u.Prefixes)
 	}
@@ -340,5 +340,35 @@ func TestReturnSettingsPrefix(t *testing.T) {
 		if _, err := returnSettingsFrom(bad); err == nil {
 			t.Errorf("%v must fail", bad)
 		}
+	}
+}
+
+// A receipt code DHL knows nothing about yet is asked again only when due.
+func TestUpdateReturnsPacesUnknownReceipt(t *testing.T) {
+	calls := 0
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer api.Close()
+	client, _ := dhl.New(api.URL, 5*time.Second)
+	client.APIURL, client.APIKey, client.APIInterval = api.URL, "key", time.Millisecond
+	ms := testMailboxWith(t, "return_receipt.eml")
+	env := &trackEnv{mail: &ms, returns: ms.Return, dhl: client, trackEvery: 10 * time.Minute, warn: func(error) {}}
+	env.returns.Prefix = "0034043400000"
+	loans := []bauduu.Loan{{ID: 8, Name: "Riesenrad 3in1 31119", Shipped: day("2026-10-14"), Status: "Ausgeliehen"}}
+	now := at("2026-11-11 17:00")
+	u := updateReturns(context.Background(), env, loans, nil, nil, nil, nil, nil, now)
+	first := calls
+	if first == 0 || len(u.Tried) != 1 || len(u.MailSeen) != 0 {
+		t.Fatalf("first run: %d calls, %+v", calls, u)
+	}
+	u = updateReturns(context.Background(), env, loans, nil, u.MailSeen, nil, u.Tried, nil, now.Add(5*time.Minute))
+	if calls != first || len(u.Tried) != 1 || len(u.MailSeen) != 0 {
+		t.Errorf("paced run: %d calls, %+v", calls, u)
+	}
+	u = updateReturns(context.Background(), env, loans, nil, u.MailSeen, nil, u.Tried, nil, now.Add(10*time.Minute))
+	if calls == first {
+		t.Errorf("due run made no call")
 	}
 }

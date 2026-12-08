@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -696,5 +697,183 @@ func TestSetupDHLAPIKey(t *testing.T) {
 	}
 	if cfg, _ := readConfig(path); cfg[keyDHLAPIKey] != "" || cfg[keyDHLZip] != "32312" {
 		t.Errorf("after removal = %v", cfg)
+	}
+}
+
+func TestTrackInterval(t *testing.T) {
+	cases := []struct {
+		parcels, perDay int
+		want            time.Duration
+	}{
+		{0, 200, 0},
+		{1, 0, 0},
+		{1, 200, 432 * time.Second},
+		{2, 200, 864 * time.Second},
+		{1, 250, 345600 * time.Millisecond},
+	}
+	for _, c := range cases {
+		if got := trackInterval(c.parcels, c.perDay); got != c.want {
+			t.Errorf("trackInterval(%d, %d) = %s, want %s", c.parcels, c.perDay, got, c.want)
+		}
+	}
+}
+
+func TestUpdateShipmentsPacesQueries(t *testing.T) {
+	calls := 0
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		io.WriteString(w, `{"shipments":[{"id":"C1","status":{"timestamp":"2026-12-08T18:25:00","statusCode":"pre-transit","description":"angekündigt"},
+			"events":[{"timestamp":"2026-12-08T18:25:00","description":"angekündigt"}]}]}`)
+	}))
+	defer api.Close()
+	client, _ := dhl.New(api.URL, 5*time.Second)
+	client.APIURL, client.APIKey, client.APIInterval = api.URL, "key", time.Millisecond
+	env := &trackEnv{dhl: client, trackEvery: trackInterval(1, 200), warn: func(err error) { t.Error(err) }}
+	loans := []bauduu.Loan{{ID: 1, Name: "Riesenrad 10247", Shipped: day("2026-12-08"), Status: "Ausgeliehen"}}
+	now := at("2026-12-08 19:00")
+	prev := []trackedShipment{{LoanID: 1, Carrier: "DHL", Code: "C1"}}
+	// Never queried: due at once.
+	u := updateShipments(context.Background(), env, loans, prev, nil, now)
+	if calls != 1 || u.Shipments[0].Checked.IsZero() {
+		t.Fatalf("first run: %d calls, %+v", calls, u.Shipments)
+	}
+	// Five minutes later the 7.2 minutes have not passed.
+	u = updateShipments(context.Background(), env, loans, u.Shipments, nil, now.Add(5*time.Minute))
+	if calls != 1 || u.Shipments[0].Tracking == nil {
+		t.Errorf("paced run: %d calls, %+v", calls, u.Shipments)
+	}
+	// A run that starts a few seconds early still counts as due.
+	u = updateShipments(context.Background(), env, loans, u.Shipments, nil, now.Add(7*time.Minute+5*time.Second))
+	if calls != 2 {
+		t.Errorf("due run: %d calls", calls)
+	}
+}
+
+func TestOpenParcels(t *testing.T) {
+	st := &watchState{
+		Shipments: []trackedShipment{{Code: "A"}, {Code: "B", Tracking: &dhl.Shipment{Delivered: true}}, {Code: "C", Carrier: "Hermes"}},
+		Returns:   []trackedShipment{{Code: "D", Carrier: "DHL"}, {Code: "E", Tracking: &dhl.Shipment{Delivered: true}, Fallback: true}},
+	}
+	if n := openParcels(st); n != 3 {
+		t.Errorf("openParcels = %d, want 3", n)
+	}
+}
+
+// A failed query counts for the pacing too.
+func TestDueAfterFailedQuery(t *testing.T) {
+	env := &trackEnv{trackEvery: 10 * time.Minute}
+	now := at("2026-12-08 19:00")
+	s := &trackedShipment{Code: "C1", Checked: now.Add(-time.Hour), Tried: now.Add(-5 * time.Minute)}
+	if env.due(s, now) {
+		t.Error("tried 5 minutes ago must wait")
+	}
+	if !env.due(s, now.Add(5*time.Minute)) {
+		t.Error("tried 10 minutes ago is due")
+	}
+}
+
+// The Riesenrad of 2026-12-08: dhl.de first (API over its limit), then the
+// API with the place, then DHL's late announcement. Only the first is news.
+func TestTrackingChangesAcrossSourcesAndLateAnnouncement(t *testing.T) {
+	s := &trackedShipment{Code: "00340434698381848870", Set: "Riesenrad (10247)"}
+	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.Local)
+	scan := time.Date(2026, 12, 8, 16, 10, 0, 0, time.Local)
+	apiScan := dhl.Event{Time: scan, Location: "Bochum", Phase: dhl.PhaseTransit,
+		Status: "Die Sendung wurde von DHL bearbeitet und wird für den Weitertransport in die Region des Empfängers vorbereitet."}
+	web := &dhl.Shipment{Source: dhl.SourceWeb, Phase: dhl.PhaseTransit, Status: "Vorbereitung für Weitertransport", StatusTime: scan,
+		DeliveryFrom: day, DeliveryTo: day.Add(23*time.Hour + 59*time.Minute),
+		Events: []dhl.Event{{Time: scan, Status: "Vorbereitung für Weitertransport"}}}
+	ch := trackingChanges(s, &dhl.Shipment{Source: dhl.SourceAPI, NotFound: "noch keine Daten verfügbar"}, web)
+	if len(ch) != 1 || ch[0].Title != "Sendung Riesenrad unterwegs" || !strings.Contains(ch[0].Line, "Zustellung voraussichtlich 10.12.\n") && !strings.HasSuffix(ch[0].Line, "Zustellung voraussichtlich 10.12.") {
+		t.Errorf("dhl.de = %+v", ch)
+	}
+	api := &dhl.Shipment{Source: dhl.SourceAPI, Phase: dhl.PhaseTransit, Status: apiScan.Status, StatusTime: scan, DeliveryFrom: day,
+		Events: []dhl.Event{apiScan}}
+	if ch := trackingChanges(s, web, api); len(ch) != 0 {
+		t.Errorf("same news from the API = %+v", ch)
+	}
+	late := *api
+	late.Events = []dhl.Event{apiScan, {Time: time.Date(2026, 12, 8, 18, 25, 0, 0, time.Local), Phase: dhl.PhaseAnnounced,
+		Status: "Die Sendung wurde elektronisch angekündigt. Sobald die Sendung von uns bearbeitet wurde, erhalten Sie weitere Informationen."}}
+	if ch := trackingChanges(s, api, &late); len(ch) != 0 {
+		t.Errorf("late announcement = %+v", ch)
+	}
+	// The API may also give the late announcement as the status.
+	lateStatus := late
+	lateStatus.Status, lateStatus.StatusTime, lateStatus.Phase = late.Events[1].Status, late.Events[1].Time, dhl.PhaseAnnounced
+	if ch := trackingChanges(s, api, &lateStatus); len(ch) != 0 {
+		t.Errorf("late announcement as status = %+v", ch)
+	}
+	// Seen first like that, the movement is the news.
+	first := lateStatus
+	first.DeliveryFrom = time.Time{}
+	ch = trackingChanges(s, &dhl.Shipment{Source: dhl.SourceAPI, NotFound: "noch keine Daten verfügbar"}, &first)
+	if len(ch) != 1 || ch[0].Title != "Sendung Riesenrad unterwegs (Bochum)" || !strings.Contains(ch[0].Line, "Weitertransport") || strings.Contains(ch[0].Line, "angekündigt") {
+		t.Errorf("first history with late announcement = %+v", ch)
+	}
+	// Back on dhl.de: its events take the API's wording and place.
+	web2 := *web
+	web2.Events = []dhl.Event{{Time: scan, Status: "Vorbereitung für Weitertransport"}, {Time: time.Date(2026, 12, 9, 8, 0, 0, 0, time.Local), Status: "Zustellfahrzeug beladen"}}
+	ch = trackingChanges(s, &late, &web2)
+	if len(ch) != 1 || ch[0].Title != "Sendung Riesenrad unterwegs (Bochum)" || !strings.Contains(ch[0].Line, "Zustellfahrzeug beladen") {
+		t.Errorf("back to dhl.de = %+v", ch)
+	}
+	if web2.Events[0].Location != "Bochum" || web2.Events[0].Status != apiScan.Status {
+		t.Errorf("mapped = %+v", web2.Events[0])
+	}
+	// Times from the state carry another location than parsed ones.
+	saved := late
+	saved.Events = slices.Clone(late.Events)
+	saved.Events[0].Time = scan.UTC()
+	web3 := *web
+	web3.Events = []dhl.Event{{Time: scan, Status: "Vorbereitung für Weitertransport"}}
+	mapEvents(&saved, &web3)
+	if web3.Events[0].Location != "Bochum" {
+		t.Errorf("mapped from saved state = %+v", web3.Events[0])
+	}
+}
+
+func TestAnnouncementEvent(t *testing.T) {
+	for _, c := range []struct {
+		e    dhl.Event
+		want bool
+	}{
+		{dhl.Event{Phase: dhl.PhaseAnnounced}, true},
+		{dhl.Event{Status: "Die Sendung wurde elektronisch angekündigt."}, true},
+		{dhl.Event{Status: "Die Auftragsdaten zu dieser Sendung wurden vom Absender elektronisch an DHL übermittelt."}, true},
+		{dhl.Event{Status: "Die Sendung wurde im Start-Paketzentrum bearbeitet."}, false},
+	} {
+		if got := c.e.Announcement(); got != c.want {
+			t.Errorf("%+v: got %t", c.e, got)
+		}
+	}
+}
+
+func TestDeliveryWindowDay(t *testing.T) {
+	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.Local)
+	for _, c := range []struct {
+		from, to time.Time
+		want     string
+	}{
+		{day, time.Time{}, "10.12."},
+		{day, day.Add(23*time.Hour + 59*time.Minute), "10.12."},
+		{day, day.Add(24 * time.Hour), "10.12."},
+		{day.Add(10 * time.Hour), day.Add(12 * time.Hour), "10.12. 10:00–12:00"},
+		{day.Add(10 * time.Hour), time.Time{}, "10.12. 10:00"},
+	} {
+		if got := deliveryWindow(&dhl.Shipment{DeliveryFrom: c.from, DeliveryTo: c.to}); got != c.want {
+			t.Errorf("%s–%s: got %q, want %q", c.from, c.to, got, c.want)
+		}
+	}
+}
+
+// Events sharing a minute are not matched: which is which is unclear.
+func TestMapEventsAmbiguousMinute(t *testing.T) {
+	m := time.Date(2026, 12, 8, 16, 10, 0, 0, time.Local)
+	old := &dhl.Shipment{Source: dhl.SourceAPI, Events: []dhl.Event{{Time: m, Status: "A", Location: "Bochum"}, {Time: m, Status: "B"}}}
+	cur := &dhl.Shipment{Source: dhl.SourceWeb, Events: []dhl.Event{{Time: m, Status: "a"}, {Time: m, Status: "b"}}}
+	mapEvents(old, cur)
+	if cur.Events[0].Status != "a" || cur.Events[1].Status != "b" {
+		t.Errorf("ambiguous mapped = %+v", cur.Events)
 	}
 }

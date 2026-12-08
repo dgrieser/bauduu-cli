@@ -31,6 +31,8 @@ type trackedShipment struct {
 	// Tracking is the last seen DHL state; nil before the first query.
 	Tracking *dhl.Shipment `json:"tracking,omitempty"`
 	Checked  time.Time     `json:"checked,omitzero"`
+	// Tried is the last query, also one that failed; watch paces by it.
+	Tried time.Time `json:"tried,omitzero"`
 	// Fallback means Tracking comes from dhl.de because the DHL API failed;
 	// the API is asked again even after delivery.
 	Fallback bool `json:"fallback,omitempty"`
@@ -176,6 +178,9 @@ type trackEnv struct {
 	// returnsOff skips return tracking, e.g. for broken return settings.
 	returnsOff bool
 	dhl        *dhl.Client // nil: tracking disabled
+	// trackEvery is the least time between two queries of one parcel; 0
+	// queries on every run.
+	trackEvery time.Duration
 	warn       func(error)
 	verbose    io.Writer
 }
@@ -185,6 +190,43 @@ type shipmentUpdate struct {
 	Shipments []trackedShipment
 	MailSeen  []string
 	Changes   []loanChange
+}
+
+// dhlQueriesPerDay is how many DHL queries watch spends per day by default:
+// the free API plan allows 250, the rest is left for track and setup.
+const dhlQueriesPerDay = 200
+
+// paceSlack lets a run that starts a little early still query.
+const paceSlack = 30 * time.Second
+
+// trackInterval spreads a daily budget of queries over the parcels: each
+// one is queried at most every 24h × parcels / perDay.
+func trackInterval(parcels, perDay int) time.Duration {
+	if parcels <= 0 || perDay <= 0 {
+		return 0
+	}
+	return time.Duration(parcels) * 24 * time.Hour / time.Duration(perDay)
+}
+
+// due reports whether a parcel may be queried again. Skipped parcels keep
+// their last state and are queried in a later run.
+func (env *trackEnv) due(s *trackedShipment, now time.Time) bool {
+	last := s.Checked
+	if s.Tried.After(last) {
+		last = s.Tried
+	}
+	return env.dueSince(s.Code, last, now)
+}
+
+// dueSince reports whether a code last queried at last may be queried now.
+func (env *trackEnv) dueSince(code string, last, now time.Time) bool {
+	if env.trackEvery <= 0 || last.IsZero() || now.Sub(last)+paceSlack >= env.trackEvery {
+		return true
+	}
+	if env.verbose != nil {
+		fmt.Fprintf(env.verbose, "DHL %s nicht abgefragt: zuletzt %s, Abstand %s\n", code, last.Local().Format("15:04"), env.trackEvery.Round(time.Second))
+	}
+	return false
 }
 
 // maxMailSeen bounds the remembered mail IDs.
@@ -251,10 +293,11 @@ func updateShipments(ctx context.Context, env *trackEnv, loans []bauduu.Loan, pr
 	}
 	for i := range u.Shipments {
 		s := &u.Shipments[i]
-		if !s.trackable() || s.done() {
+		if !s.trackable() || s.done() || !env.due(s, now) {
 			continue
 		}
 		cur, err := env.dhl.Track(ctx, s.Code, env.zip)
+		s.Tried = now.UTC().Truncate(time.Second)
 		if err != nil {
 			env.warn(fmt.Errorf("%s (%s): %w", s.Code, shortSet(s.Set), err))
 			if cur == nil {
@@ -322,17 +365,30 @@ func statusChanged(old, cur *dhl.Shipment) bool {
 // history event, or the status when the history is not available. The title
 // says only where the parcel is; the description has one line per event.
 func trackingChanges(s *trackedShipment, old, cur *dhl.Shipment) []loanChange {
+	mapEvents(old, cur)
 	if old != nil && old.Fingerprint() == cur.Fingerprint() {
 		return nil
 	}
 	var lines []string
-	fresh := newEvents(old, cur)
+	fresh := lateAnnouncementsOut(cur, newEvents(old, cur))
+	// A late announcement can be the status too, also the one the API
+	// takes from the newest event.
+	late := moving(cur) && (cur.Phase == dhl.PhaseAnnounced || dhl.Event{Status: cur.Status}.Announcement())
 	switch {
 	case len(fresh) > 0:
 		for _, e := range fresh {
 			lines = append(lines, eventLine(e))
 		}
-	case cur.Status != "" && (old == nil || statusChanged(old, cur)):
+	case late && (old == nil || !moving(old)):
+		// The first history behind a late announcement: the newest
+		// movement is the news.
+		for i := len(cur.Events) - 1; i >= 0; i-- {
+			if !cur.Events[i].Announcement() {
+				lines = append(lines, eventLine(cur.Events[i]))
+				break
+			}
+		}
+	case cur.Status != "" && !late && (old == nil || statusChanged(old, cur)):
 		// Without a known history (first query) only the current status
 		// is news.
 		line := cur.Status
@@ -359,11 +415,13 @@ func trackingChanges(s *trackedShipment, old, cur *dhl.Shipment) []loanChange {
 	} else {
 		desc += "\n" + strings.Join(lines, "\n")
 	}
-	located := fresh
-	if len(located) == 0 {
-		located = cur.Events
+	shown := cur
+	if late && cur.Phase == dhl.PhaseAnnounced {
+		c := *cur
+		c.Phase = dhl.PhaseTransit
+		shown = &c
 	}
-	state := parcelState(cur, located)
+	state := parcelState(shown, lastLocation(old, cur))
 	title := "Sendung " + set + " " + state
 	if s.Return {
 		title = set + " " + state
@@ -379,10 +437,77 @@ func trackingChanges(s *trackedShipment, old, cur *dhl.Shipment) []loanChange {
 	return []loanChange{{Title: title, Line: desc, Shipment: true, Set: set, State: state}}
 }
 
+// mapEvents brings dhl.de's events in line with the API's: both come from
+// the same DHL history and carry the same times, but dhl.de words them
+// briefly and names no places. An event of cur from dhl.de that old has at
+// the same minute takes old's version: the API's wording and place, also
+// when old is from dhl.de and got them from an earlier API answer. So
+// switching between the sources neither changes texts nor loses places.
+func mapEvents(old, cur *dhl.Shipment) {
+	if old == nil || source(cur) != dhl.SourceWeb {
+		return
+	}
+	// Unix minutes: times loaded from the state and parsed from DHL differ
+	// in their location, which map keys of time.Time would tell apart.
+	// Only one event on each side in a minute is a sure match.
+	minute := func(t time.Time) int64 { return t.Unix() / 60 }
+	group := func(events []dhl.Event) map[int64][]int {
+		m := map[int64][]int{}
+		for i, e := range events {
+			if !e.Time.IsZero() {
+				m[minute(e.Time)] = append(m[minute(e.Time)], i)
+			}
+		}
+		return m
+	}
+	olds := group(old.Events)
+	for k, idx := range group(cur.Events) {
+		if o := olds[k]; len(idx) == 1 && len(o) == 1 {
+			cur.Events[idx[0]] = old.Events[o[0]]
+		}
+	}
+}
+
+// lateAnnouncementsOut drops announcements DHL adds after the parcel is
+// already moving: the label data often comes hours after the first scan,
+// which says nothing new.
+func lateAnnouncementsOut(cur *dhl.Shipment, fresh []dhl.Event) []dhl.Event {
+	if !moving(cur) {
+		return fresh
+	}
+	return slices.DeleteFunc(slices.Clone(fresh), func(e dhl.Event) bool { return e.Announcement() })
+}
+
+// moving reports whether DHL has the parcel: an event other than the
+// announcement.
+func moving(cur *dhl.Shipment) bool {
+	return slices.ContainsFunc(cur.Events, func(e dhl.Event) bool { return !e.Announcement() })
+}
+
+// lastLocation is the newest place DHL named for the parcel, in cur or,
+// when cur names none (dhl.de), in old.
+func lastLocation(old, cur *dhl.Shipment) string {
+	for _, s := range []*dhl.Shipment{cur, old} {
+		if s == nil {
+			continue
+		}
+		var last dhl.Event
+		for _, e := range s.Events {
+			if e.Location != "" && !e.Time.Before(last.Time) {
+				last = e
+			}
+		}
+		if last.Location != "" {
+			return last.Location
+		}
+	}
+	return ""
+}
+
 // parcelState says in a few words where the parcel is, for titles:
-// "unterwegs (Bielefeld)" names the newest place among events. It is ""
+// "unterwegs (Bielefeld)" names the newest place DHL named. It is ""
 // when DHL's answer does not tell.
-func parcelState(cur *dhl.Shipment, events []dhl.Event) string {
+func parcelState(cur *dhl.Shipment, location string) string {
 	if cur.Delivered {
 		return "zugestellt"
 	}
@@ -390,10 +515,8 @@ func parcelState(cur *dhl.Shipment, events []dhl.Event) string {
 	case dhl.PhaseAnnounced:
 		return "angekündigt"
 	case dhl.PhaseTransit:
-		for i := len(events) - 1; i >= 0; i-- {
-			if events[i].Location != "" {
-				return "unterwegs (" + events[i].Location + ")"
-			}
+		if location != "" {
+			return "unterwegs (" + location + ")"
 		}
 		return "unterwegs"
 	case dhl.PhaseOutForDelivery:
@@ -424,8 +547,10 @@ func eventLine(e dhl.Event) string {
 }
 
 // sameWindow reports whether a and b announce the same delivery window.
+// The sources give a day differently (dhl.de with an end, the API
+// without), so the window as shown counts.
 func sameWindow(a, b *dhl.Shipment) bool {
-	return a.DeliveryFrom.Equal(b.DeliveryFrom) && a.DeliveryTo.Equal(b.DeliveryTo)
+	return deliveryWindow(a) == deliveryWindow(b)
 }
 
 func deliveryWindow(s *dhl.Shipment) string {
@@ -433,9 +558,15 @@ func deliveryWindow(s *dhl.Shipment) string {
 		return ""
 	}
 	from := s.DeliveryFrom.Local()
+	to := s.DeliveryTo.Local()
+	midnight := func(t time.Time) bool { return t.Hour() == 0 && t.Minute() == 0 }
+	// A day without hours: midnight, up to the end of that day at most.
+	if midnight(from) && (s.DeliveryTo.IsZero() || !to.After(from) || to.Sub(from) >= 23*time.Hour && to.Sub(from) <= 24*time.Hour) {
+		return from.Format("02.01.")
+	}
 	w := from.Format("02.01. 15:04")
-	if !s.DeliveryTo.IsZero() && s.DeliveryTo.After(s.DeliveryFrom) {
-		w += "–" + s.DeliveryTo.Local().Format("15:04")
+	if !s.DeliveryTo.IsZero() && to.After(from) {
+		w += "–" + to.Format("15:04")
 	}
 	return w
 }
@@ -682,10 +813,11 @@ func runTrack(ctx context.Context, out io.Writer, opts *options, f *trackFlags, 
 	// Known codes come from the watch state, if there is one.
 	var prev, prevReturns []trackedShipment
 	var seen, returnSeen, prefixes []string
+	var tried map[string]time.Time
 	if path := defaultStatePath(creds.User); path != "" {
 		if st, err := loadState(path); err == nil && st != nil && strings.EqualFold(st.User, creds.User) {
 			prev, seen = st.Shipments, st.MailSeen
-			prevReturns, returnSeen, prefixes = st.Returns, st.ReturnMailSeen, st.ReturnPrefixes
+			prevReturns, returnSeen, prefixes, tried = st.Returns, st.ReturnMailSeen, st.ReturnPrefixes, st.ReturnTried
 		}
 	}
 	// track always queries, delivered or not.
@@ -707,7 +839,7 @@ func runTrack(ctx context.Context, out io.Writer, opts *options, f *trackFlags, 
 	env.warn = func(err error) { failed = append(failed, err) }
 	now := time.Now()
 	u := updateShipments(ctx, env, loans, prev, seen, now)
-	r := updateReturns(ctx, env, loans, prevReturns, returnSeen, prefixes, u.Shipments, now)
+	r := updateReturns(ctx, env, loans, prevReturns, returnSeen, prefixes, tried, u.Shipments, now)
 	pending := pendingLoans(loans, u.Shipments)
 	if err := renderShipments(out, opts, append(r.Returns, u.Shipments...), env.dhl.APIKey == ""); err != nil {
 		return err
